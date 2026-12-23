@@ -1,6 +1,7 @@
 // Stellar Asset Risk Check: one free route (/health) and one paid route (POST /paid), at $0.01 a call.
 // A buyer sends an asset code and the issuer's account; the answer says what that issuer is allowed to do to
 // the buyer's balance: freeze it, take it back, or neither. The flags are read from Horizon, which is public.
+// The answer ends in one `decision` a caller can act on (allow, caution, avoid) next to the `checks` it rests on.
 //
 // The route answers 400 to a body without a valid `asset` and `issuer`. The payment middleware has verified the
 // payment by then, and it does not settle it because the answer is 400 or above: that is the request
@@ -59,37 +60,45 @@ function count(value) {
 }
 
 /**
+ * The four flags Horizon reports, each with the weight it carries in the score, the severity the answer labels it
+ * with, and the sentence it adds to `reasons`. One table, so the score, the reasons and the `checks` list can never
+ * drift apart. A set `auth_immutable` is the only entry that lowers the score: the issuer can no longer tighten
+ * its hold on a buyer's balance, so it reads as `info` rather than as a risk.
+ */
+const CHECKED_FLAGS = [
+  { flag: "auth_clawback_enabled", points: 50, severity: "high", reason: "the issuer can take your balance back without your consent" },
+  { flag: "auth_revocable", points: 25, severity: "medium", reason: "the issuer can freeze your balance" },
+  { flag: "auth_required", points: 10, severity: "low", reason: "the issuer must approve you before you can hold it" },
+  { flag: "auth_immutable", points: -20, severity: "info", reason: "the issuer can no longer change these flags" },
+];
+
+/** One word a caller can branch on. `risk` says how bad it is; `decision` says what to do about it. */
+const DECISION_FOR_RISK = { high: "avoid", medium: "caution", low: "allow" };
+
+/**
  * The verdict, from the four flags Horizon reports on an asset. Deterministic: the same flags always give the
- * same score, risk and reasons, so the answer can be checked by hand and re-run in a test.
+ * same score, risk, decision, reasons and checks, so the answer can be checked by hand and re-run in a test.
+ * `reasons` is the finding in prose; `checks` is the same finding one flag at a time, with the weight it carried,
+ * so a caller can branch on a single flag without reading prose, and can add the weights up to see the arithmetic
+ * behind the score. The score is clamped to 0..100 after the weights are added.
  */
 export function riskFromFlags(flags = {}) {
-  const clawback = flags.auth_clawback_enabled === true;
-  const revocable = flags.auth_revocable === true;
-  const required = flags.auth_required === true;
-  const immutable = flags.auth_immutable === true;
-
   let score = 0;
   const reasons = [];
-  if (clawback) {
-    score += 50;
-    reasons.push("the issuer can take your balance back without your consent");
-  }
-  if (revocable) {
-    score += 25;
-    reasons.push("the issuer can freeze your balance");
-  }
-  if (required) {
-    score += 10;
-    reasons.push("the issuer must approve you before you can hold it");
-  }
-  if (immutable) {
-    score -= 20;
-    reasons.push("the issuer can no longer change these flags");
+  const checks = [];
+  for (const { flag, points, severity, reason } of CHECKED_FLAGS) {
+    const set = flags[flag] === true;
+    checks.push({ flag, set, points: set ? points : 0, severity: set ? severity : "none" });
+    if (set) {
+      score += points;
+      reasons.push(reason);
+    }
   }
   score = Math.max(0, Math.min(100, score));
   if (reasons.length === 0) reasons.push("this asset sets no freeze, clawback or approval flag");
 
-  return { risk: score >= 50 ? "high" : score >= 25 ? "medium" : "low", score, reasons };
+  const risk = score >= 50 ? "high" : score >= 25 ? "medium" : "low";
+  return { risk, score, reasons, decision: DECISION_FOR_RISK[risk], checks };
 }
 
 /**
@@ -106,6 +115,8 @@ export function answerFor({ code, issuer, record, network, now }) {
       found: false,
       risk: "unknown",
       score: null,
+      decision: "unknown",
+      checks: [],
       flags: null,
       holders: null,
       totalBalances: null,
@@ -115,12 +126,14 @@ export function answerFor({ code, issuer, record, network, now }) {
   }
 
   const flags = record.flags ?? {};
-  const { risk, score, reasons } = riskFromFlags(flags);
+  const { risk, score, reasons, decision, checks } = riskFromFlags(flags);
   return {
     ...base,
     found: true,
     risk,
     score,
+    decision,
+    checks,
     flags: {
       authRequired: flags.auth_required === true,
       authRevocable: flags.auth_revocable === true,

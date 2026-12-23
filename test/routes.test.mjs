@@ -127,6 +127,13 @@ test("a valid request is answered with the verdict, and settled once", async () 
     assert.equal(answer.found, true);
     assert.equal(answer.risk, "medium");
     assert.equal(answer.score, 25);
+    assert.equal(answer.decision, "caution");
+    assert.deepEqual(
+      answer.checks.map((check) => check.flag),
+      ["auth_clawback_enabled", "auth_revocable", "auth_required", "auth_immutable"],
+    );
+    assert.equal(answer.checks.find((check) => check.flag === "auth_revocable").points, 25);
+    assert.equal(answer.checks.find((check) => check.flag === "auth_clawback_enabled").set, false);
     assert.deepEqual(answer.flags, { authRequired: false, authRevocable: true, authImmutable: false, authClawbackEnabled: false });
     assert.equal(answer.holders, 1234);
     assert.equal(answer.totalBalances, "12345.6789012");
@@ -145,6 +152,7 @@ test("an asset whose issuer can take it back is high risk", async () => {
     const answer = await (await pay(url, await challenge(url), JSON.stringify(VALID))).json();
     assert.equal(answer.risk, "high");
     assert.equal(answer.score, 75);
+    assert.equal(answer.decision, "avoid");
     assert.ok(answer.reasons.some((reason) => reason.includes("take your balance back")));
   });
 });
@@ -165,6 +173,7 @@ test("an asset with no flag set is low risk", async () => {
     const answer = await (await pay(url, await challenge(url), JSON.stringify(VALID))).json();
     assert.equal(answer.risk, "low");
     assert.equal(answer.score, 0);
+    assert.equal(answer.decision, "allow");
     assert.deepEqual(answer.flags, { authRequired: false, authRevocable: false, authImmutable: false, authClawbackEnabled: false });
   });
 });
@@ -178,6 +187,8 @@ test("an asset that is not on this network is a paid answer, not a refusal", asy
     assert.equal(answer.found, false);
     assert.equal(answer.risk, "unknown");
     assert.equal(answer.score, null);
+    assert.equal(answer.decision, "unknown");
+    assert.deepEqual(answer.checks, []);
     assert.equal(answer.network, "stellar:pubnet");
     assert.equal(answer.source, "horizon");
     assert.deepEqual(facilitator.calls, { verify: 1, settle: 1 });
@@ -219,18 +230,43 @@ for (const [what, body, contentType, status] of refused) {
 
 test("the verdict is a pure function of the four flags", () => {
   const cases = [
-    [{}, 0, "low"],
-    [{ auth_clawback_enabled: true }, 50, "high"],
-    [{ auth_revocable: true }, 25, "medium"],
-    [{ auth_required: true }, 10, "low"],
-    [{ auth_immutable: true }, 0, "low"], // clamped, never negative
+    [{}, 0, "low", "allow"],
+    [{ auth_clawback_enabled: true }, 50, "high", "avoid"],
+    [{ auth_revocable: true }, 25, "medium", "caution"],
+    [{ auth_required: true }, 10, "low", "allow"],
+    [{ auth_immutable: true }, 0, "low", "allow"], // clamped, never negative
   ];
-  for (const [flags, score, risk] of cases) {
+  for (const [flags, score, risk, decision] of cases) {
+    const verdict = riskFromFlags(flags);
     assert.deepEqual(
-      { score: riskFromFlags(flags).score, risk: riskFromFlags(flags).risk },
-      { score, risk },
+      { score: verdict.score, risk: verdict.risk, decision: verdict.decision },
+      { score, risk, decision },
     );
   }
+});
+
+test("the checks list carries every flag, its weight and its severity", () => {
+  const verdict = riskFromFlags({ auth_clawback_enabled: true, auth_immutable: true });
+  assert.deepEqual(verdict.checks, [
+    { flag: "auth_clawback_enabled", set: true, points: 50, severity: "high" },
+    { flag: "auth_revocable", set: false, points: 0, severity: "none" },
+    { flag: "auth_required", set: false, points: 0, severity: "none" },
+    { flag: "auth_immutable", set: true, points: -20, severity: "info" },
+  ]);
+  assert.equal(verdict.score, 30); // 50 - 20
+  assert.equal(verdict.risk, "medium");
+  assert.equal(verdict.decision, "caution");
+});
+
+test("the weights add up to the score, and only the score is clamped", () => {
+  const sum = (flags) => riskFromFlags(flags).checks.reduce((total, check) => total + check.points, 0);
+  assert.equal(sum({}), 0);
+  assert.equal(sum({ auth_clawback_enabled: true }), 50);
+  assert.equal(sum({ auth_clawback_enabled: true, auth_revocable: true, auth_required: true }), 85);
+  // An `auth_immutable` flag on its own cannot push the score below the floor: the score is clamped, the weight is
+  // reported as it is, so a caller can still see why the band was reached.
+  assert.equal(sum({ auth_immutable: true }), -20);
+  assert.equal(riskFromFlags({ auth_immutable: true }).score, 0);
 });
 
 test("without a payment, the paid route answers 402 and the facilitator is not asked to settle", async () => {
