@@ -1,0 +1,2 @@
+# Check files out with LF on every system, so the tests and the workflow read the same text on Windows as on macOS and Linux.
+* text=auto eol=lf

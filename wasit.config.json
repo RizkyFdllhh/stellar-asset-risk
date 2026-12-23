@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "service": {
+    "start": "npm start",
+    "ready": {
+      "url": "http://127.0.0.1:4413/health",
+      "timeoutSeconds": 60
+    }
+  },
+  "defaultEnvironment": "testnet",
+  "environments": {
+    "testnet": {
+      "baseUrl": "http://127.0.0.1:4413",
+      "network": "stellar:testnet",
+      "operatedByMe": true,
+      "pinned": {
+        "payTo": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"
+      }
+    },
+    "mainnet": {
+      "baseUrl": "http://127.0.0.1:4414",
+      "network": "stellar:pubnet",
+      "operatedByMe": true,
+      "rpcUrl": "https://mainnet.sorobanrpc.com",
+      "maxRunUsd": 1,
+      "pinned": {
+        "payTo": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        "asset": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"
+      }
+    }
+  },
+  "endpoints": [
+    {
+      "name": "paid",
+      "protocol": "x402",
+      "path": "/paid",
+      "method": "POST",
+      "body": {
+        "topic": "stellar"
+      },
+      "reject": {
+        "body": {
+          "note": "no topic here"
+        },
+        "note": "a body without topic must be refused"
+      }
+    }
+  ]
+}

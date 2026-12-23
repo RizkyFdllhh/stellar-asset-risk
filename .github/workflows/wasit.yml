@@ -1,0 +1,172 @@
+# Wasit's checks on this seller in GitHub Actions, with the Wasit v0.8.0 Action. Three jobs:
+#
+# - testnet: on every pull request, the free read-only checks (X402-01 to X402-05) on Stellar testnet, with a
+#   comment on the pull request. On a push to main, and by hand ("testnet-full"), the payment tier too
+#   (X402-06 to X402-11, test USDC only) when the repository secret WASIT_TESTNET_PAYER holds a testnet payer key
+#   made only for testing; without it, the read-only checks. The key never reaches a pull request run.
+# - mainnet-read-only: on a push to main, and by hand, the read-only checks on Stellar mainnet. It pays nothing and
+#   signs nothing. It needs the repository secret OZ_MAINNET_API_KEY (your OpenZeppelin mainnet key) for the seller;
+#   without it the job says so and stops. Never on a pull request, so that key never reaches code under review.
+# - mainnet-paid: by hand only ("mainnet-paid"), the paid checks on Stellar mainnet against your deployed seller
+#   (real USDC, at most $1 a payment and $5 a run). The payer key is the secret WASIT_MAINNET_PAYER_SECRET of the
+#   GitHub environment "wasit-mainnet", limited to main and with a required reviewer. See README, Step 7.
+#
+# Limit: code that ran earlier in a job (here, npm ci with install scripts off) runs as the same user as Wasit.
+name: Wasit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Which run
+        type: choice
+        options:
+          - testnet-full
+          - mainnet-read-only
+          - mainnet-paid
+        default: testnet-full
+      environment:
+        description: "mainnet-paid only: the environment of your deployed seller in wasit.config.json"
+        type: string
+        default: mainnet-deployed
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+  checks: write
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('wasit-pr-{0}', github.event.pull_request.number) || format('wasit-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  testnet:
+    name: Wasit (testnet)
+    # Skipped only in the template repository itself, whose config keeps the placeholder address on purpose.
+    if: github.repository != 'wasit-labs/wasit-starter' && (github.event_name != 'workflow_dispatch' || inputs.run == 'testnet-full')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Install the seller
+        run: npm ci --ignore-scripts
+
+      # Pinned to the commit of the Wasit v0.8.0 release. Do not use a branch name.
+      # Wasit starts the seller with `npm start` (service.start in wasit.config.json), on the public testnet facilitator.
+      - uses: wasit-labs/wasit/action@45e6802ae7856a691fa625a2aa4ba8c8ce7534d1
+        with:
+          config: wasit.config.json
+          environment: testnet
+          tier: ${{ (github.event_name != 'pull_request' && secrets.WASIT_TESTNET_PAYER != '') && 'payment' || 'read-only' }}
+        env:
+          STELLAR_PRIVATE_KEY: ${{ github.event_name != 'pull_request' && secrets.WASIT_TESTNET_PAYER || '' }}
+
+  mainnet-read-only:
+    name: Wasit (mainnet, read-only)
+    if: github.repository != 'wasit-labs/wasit-starter' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run == 'mainnet-read-only'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check for the mainnet facilitator key
+        id: key
+        env:
+          OZ_MAINNET_API_KEY: ${{ secrets.OZ_MAINNET_API_KEY }}
+        run: |
+          if [ -z "$OZ_MAINNET_API_KEY" ]; then
+            echo "::notice title=Wasit mainnet read-only not run::Add the repository secret OZ_MAINNET_API_KEY (your OpenZeppelin mainnet key) to run the read-only checks on Stellar mainnet. See README, Step 6."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.key.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.key.outputs.ready == 'true'
+        with:
+          node-version: 22
+
+      - name: Install the seller
+        if: steps.key.outputs.ready == 'true'
+        run: npm ci --ignore-scripts
+
+      # The seller on mainnet listens on 127.0.0.1:4414. Only this step gets the key; the seller removes it from its
+      # own environment as it starts, and prints no key.
+      - name: Start the seller on Stellar mainnet
+        if: steps.key.outputs.ready == 'true'
+        env:
+          OZ_API_KEY: ${{ secrets.OZ_MAINNET_API_KEY }}
+          X402_NETWORK: stellar:pubnet
+        run: |
+          nohup npm start > seller-mainnet.log 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:4414/health > /dev/null 2>&1; then
+              cat seller-mainnet.log
+              exit 0
+            fi
+            sleep 1
+          done
+          cat seller-mainnet.log
+          echo "The seller did not answer on http://127.0.0.1:4414/health within 60 seconds." >&2
+          exit 1
+
+      # service.ready in wasit.config.json waits on the testnet port, so Wasit reads the seller started above from a
+      # copy of the config without its service block. The seller and this copy pin the same payTo.
+      - name: Point Wasit at the running seller
+        if: steps.key.outputs.ready == 'true'
+        run: >-
+          node -e 'const fs = require("node:fs"); const c = JSON.parse(fs.readFileSync("wasit.config.json", "utf8"));
+          delete c.service; fs.writeFileSync("wasit.mainnet-ci.json", JSON.stringify(c, null, 2) + "\n");'
+
+      # Pinned to the commit of the Wasit v0.8.0 release. Read-only: nothing is paid or signed.
+      - uses: wasit-labs/wasit/action@45e6802ae7856a691fa625a2aa4ba8c8ce7534d1
+        if: steps.key.outputs.ready == 'true'
+        with:
+          config: wasit.mainnet-ci.json
+          environment: mainnet
+
+      - name: Stop the seller
+        if: always() && steps.key.outputs.ready == 'true'
+        run: pkill -f "node server.mjs" || true
+
+  mainnet-paid:
+    name: Wasit (mainnet, paid, by hand)
+    if: github.repository != 'wasit-labs/wasit-starter' && github.event_name == 'workflow_dispatch' && inputs.run == 'mainnet-paid'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Create this environment in Settings > Environments: deployment branch main only, a required reviewer, and the
+    # secret WASIT_MAINNET_PAYER_SECRET (a payer account made for this run, at most $10 in USDC).
+    environment: wasit-mainnet
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # Pinned to the commit of the Wasit v0.8.0 release. The Action starts no service on mainnet: it reads your
+      # deployed seller (an https:// baseUrl), and runs only on workflow_dispatch on the default branch.
+      - uses: wasit-labs/wasit/action@45e6802ae7856a691fa625a2aa4ba8c8ce7534d1
+        with:
+          config: wasit.config.json
+          environment: ${{ inputs.environment }}
+          tier: payment
+          mainnet: true
+        env:
+          WASIT_MAINNET_PAYER_SECRET: ${{ secrets.WASIT_MAINNET_PAYER_SECRET }}

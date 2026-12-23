@@ -1,0 +1,7 @@
+node_modules/
+.env
+.env.*
+*.key
+*.pem
+wasit-report*.json
+.DS_Store
