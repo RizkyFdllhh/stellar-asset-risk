@@ -37,13 +37,14 @@
       "path": "/paid",
       "method": "POST",
       "body": {
-        "topic": "stellar"
+        "asset": "USDC",
+        "issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
       },
       "reject": {
         "body": {
-          "note": "no topic here"
+          "note": "no asset and no issuer here"
         },
-        "note": "a body without topic must be refused"
+        "note": "a body without an asset code and an issuer account must be refused"
       }
     }
   ]

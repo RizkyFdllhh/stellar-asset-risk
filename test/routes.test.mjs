@@ -1,15 +1,51 @@
-// The money path of the paid route, against a stand-in facilitator that counts what it is asked to settle.
-// Offline: nothing leaves this machine, nothing is signed.
+// The money path of the paid route, against a stand-in facilitator that counts what it is asked to settle, and a
+// stand-in Horizon that answers with the shape Horizon really uses (accounts and balances are objects, one entry
+// per authorisation state). Offline: nothing leaves this machine, nothing is signed.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@stellar/stellar-sdk";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import express from "express";
-import { LIFETIME_SECONDS, ROUTE, createRoutes } from "../src/routes.mjs";
+import { HORIZON, LIFETIME_SECONDS, ROUTE, createRoutes, riskFromFlags } from "../src/routes.mjs";
 
 const USDC = {
   "stellar:testnet": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
   "stellar:pubnet": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+};
+
+// Circle's testnet USDC issuer: a real asset that exists on testnet, so the run of Step 4 has something to read.
+const ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+const VALID = { asset: "USDC", issuer: ISSUER };
+
+// What Horizon really sends for an asset. The four flags are the product: they decide the verdict.
+function horizonAsset(flags = {}) {
+  return {
+    asset_code: "USDC",
+    asset_issuer: ISSUER,
+    accounts: { authorized: 1234, authorized_to_maintain_liabilities: 0, unauthorized: 0 },
+    balances: { authorized: "12345.6789012", authorized_to_maintain_liabilities: "0.0000000", unauthorized: "0.0000000" },
+    contract_id: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    flags: { auth_required: false, auth_revocable: false, auth_immutable: false, auth_clawback_enabled: false, ...flags },
+  };
+}
+
+const FREEZE_ME = horizonAsset({ auth_revocable: true, auth_clawback_enabled: false }); // Circle's testnet USDC
+const TAKE_BACK = horizonAsset({ auth_revocable: true, auth_clawback_enabled: true });
+const LOCKED_IN = horizonAsset({ auth_revocable: true, auth_clawback_enabled: true, auth_immutable: true });
+const SAFE = horizonAsset();
+
+// The real fetch, kept for the seller on 127.0.0.1 and replaced for the two Horizon hosts only.
+const realFetch = globalThis.fetch;
+const HORIZON_HOSTS = Object.values(HORIZON);
+let horizonAnswers = []; // an array of records, one Response, or one Error
+globalThis.fetch = (input, init) => {
+  const url = String(input);
+  if (HORIZON_HOSTS.some((host) => url.startsWith(host))) {
+    if (horizonAnswers instanceof Response) return Promise.resolve(horizonAnswers);
+    if (horizonAnswers instanceof Error) return Promise.reject(horizonAnswers);
+    return Promise.resolve(Response.json({ _embedded: { records: horizonAnswers } }));
+  }
+  return realFetch(input, init);
 };
 
 function standInFacilitator(network) {
@@ -39,7 +75,7 @@ async function withSeller(network, run) {
   await new Promise((resolve) => server.once("listening", resolve));
   const url = `http://127.0.0.1:${server.address().port}${ROUTE}`;
   try {
-    await run({ url, payTo, facilitator });
+    await run({ url, payTo, facilitator, network });
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -60,6 +96,10 @@ async function pay(url, required, body, contentType = "application/json") {
   });
 }
 
+test.after(() => {
+  globalThis.fetch = realFetch;
+});
+
 for (const network of ["stellar:testnet", "stellar:pubnet"]) {
   test(`${network}: the 402 asks for the configured payTo, network, USDC and lifetime`, async () => {
     await withSeller(network, async ({ url, payTo, facilitator }) => {
@@ -77,25 +117,98 @@ for (const network of ["stellar:testnet", "stellar:pubnet"]) {
   });
 }
 
-test("a valid request with a payment is answered 200 and settled once", async () => {
+test("a valid request is answered with the verdict, and settled once", async () => {
   await withSeller("stellar:testnet", async ({ url, facilitator }) => {
-    const response = await pay(url, await challenge(url), JSON.stringify({ topic: "stellar" }));
+    horizonAnswers = [FREEZE_ME];
+    const response = await pay(url, await challenge(url), JSON.stringify(VALID));
     assert.equal(response.status, 200);
-    assert.equal((await response.json()).topic, "stellar");
+    const answer = await response.json();
+    assert.deepEqual(answer.requested, VALID);
+    assert.equal(answer.found, true);
+    assert.equal(answer.risk, "medium");
+    assert.equal(answer.score, 25);
+    assert.deepEqual(answer.flags, { authRequired: false, authRevocable: true, authImmutable: false, authClawbackEnabled: false });
+    assert.equal(answer.holders, 1234);
+    assert.equal(answer.totalBalances, "12345.6789012");
+    assert.equal(answer.tokenContract, "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA");
+    assert.equal(answer.network, "stellar:testnet");
+    assert.equal(answer.source, "horizon-testnet");
+    assert.ok(answer.reasons.length >= 1);
+    assert.ok(answer.reasons.some((reason) => reason.includes("freeze")));
     assert.deepEqual(facilitator.calls, { verify: 1, settle: 1 });
   });
 });
 
+test("an asset whose issuer can take it back is high risk", async () => {
+  await withSeller("stellar:testnet", async ({ url }) => {
+    horizonAnswers = [TAKE_BACK];
+    const answer = await (await pay(url, await challenge(url), JSON.stringify(VALID))).json();
+    assert.equal(answer.risk, "high");
+    assert.equal(answer.score, 75);
+    assert.ok(answer.reasons.some((reason) => reason.includes("take your balance back")));
+  });
+});
+
+test("an issuer that can no longer change its flags lowers the score", async () => {
+  await withSeller("stellar:testnet", async ({ url }) => {
+    horizonAnswers = [LOCKED_IN];
+    const answer = await (await pay(url, await challenge(url), JSON.stringify(VALID))).json();
+    assert.equal(answer.score, 55); // 50 + 25 - 20
+    assert.equal(answer.risk, "high");
+    assert.ok(answer.reasons.some((reason) => reason.includes("no longer change")));
+  });
+});
+
+test("an asset with no flag set is low risk", async () => {
+  await withSeller("stellar:testnet", async ({ url }) => {
+    horizonAnswers = [SAFE];
+    const answer = await (await pay(url, await challenge(url), JSON.stringify(VALID))).json();
+    assert.equal(answer.risk, "low");
+    assert.equal(answer.score, 0);
+    assert.deepEqual(answer.flags, { authRequired: false, authRevocable: false, authImmutable: false, authClawbackEnabled: false });
+  });
+});
+
+test("an asset that is not on this network is a paid answer, not a refusal", async () => {
+  await withSeller("stellar:pubnet", async ({ url, facilitator }) => {
+    horizonAnswers = [];
+    const response = await pay(url, await challenge(url), JSON.stringify(VALID));
+    assert.equal(response.status, 200, "the same request must stay valid on mainnet, or X402-06 fails there");
+    const answer = await response.json();
+    assert.equal(answer.found, false);
+    assert.equal(answer.risk, "unknown");
+    assert.equal(answer.score, null);
+    assert.equal(answer.network, "stellar:pubnet");
+    assert.equal(answer.source, "horizon");
+    assert.deepEqual(facilitator.calls, { verify: 1, settle: 1 });
+  });
+});
+
+test("a source that fails answers 502 and is not charged", async () => {
+  await withSeller("stellar:testnet", async ({ url, facilitator }) => {
+    horizonAnswers = new Response("upstream is down", { status: 503 });
+    const response = await pay(url, await challenge(url), JSON.stringify(VALID));
+    assert.equal(response.status, 502);
+    const answer = await response.json();
+    assert.match(answer.error, /the asset source did not answer/);
+    assert.equal(facilitator.calls.verify, 1);
+    assert.equal(facilitator.calls.settle, 0, "the buyer is not charged for an answer they did not get");
+  });
+});
+
 const refused = [
-  ["the reject case (no topic)", JSON.stringify({ note: "no topic here" }), "application/json", 400],
-  ["an empty topic", JSON.stringify({ topic: "  " }), "application/json", 400],
+  ["the reject case (no asset and no issuer)", JSON.stringify({ note: "no issuer here" }), "application/json", 400],
+  ["a body without an issuer", JSON.stringify({ asset: "USDC" }), "application/json", 400],
+  ["an issuer that is not a Stellar address", JSON.stringify({ asset: "USDC", issuer: "not-an-address" }), "application/json", 400],
+  ["an asset code over 12 characters", JSON.stringify({ asset: "A".repeat(13), issuer: ISSUER }), "application/json", 400],
   ["a body that is not JSON", "{not json", "application/json", 400],
-  ["a body over 16 KB", JSON.stringify({ topic: "x".repeat(17 * 1024) }), "application/json", 413],
-  ["a body that is not sent as JSON", "topic=stellar", "application/x-www-form-urlencoded", 400],
+  ["a body over 16 KB", JSON.stringify({ asset: "x".repeat(17 * 1024) }), "application/json", 413],
+  ["a body that is not sent as JSON", "asset=USDC", "application/x-www-form-urlencoded", 400],
 ];
 for (const [what, body, contentType, status] of refused) {
   test(`${what}: refused with ${status} after the payment is verified, and not settled`, async () => {
     await withSeller("stellar:testnet", async ({ url, facilitator }) => {
+      horizonAnswers = [FREEZE_ME];
       const response = await pay(url, await challenge(url), body, contentType);
       assert.equal(response.status, status);
       assert.equal(facilitator.calls.verify, 1, "the payment was verified, so X402-11 has something to watch");
@@ -103,6 +216,22 @@ for (const [what, body, contentType, status] of refused) {
     });
   });
 }
+
+test("the verdict is a pure function of the four flags", () => {
+  const cases = [
+    [{}, 0, "low"],
+    [{ auth_clawback_enabled: true }, 50, "high"],
+    [{ auth_revocable: true }, 25, "medium"],
+    [{ auth_required: true }, 10, "low"],
+    [{ auth_immutable: true }, 0, "low"], // clamped, never negative
+  ];
+  for (const [flags, score, risk] of cases) {
+    assert.deepEqual(
+      { score: riskFromFlags(flags).score, risk: riskFromFlags(flags).risk },
+      { score, risk },
+    );
+  }
+});
 
 test("without a payment, the paid route answers 402 and the facilitator is not asked to settle", async () => {
   await withSeller("stellar:testnet", async ({ url, facilitator }) => {
